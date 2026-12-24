@@ -207,11 +207,17 @@ export interface IQueueBackend {
    * (wait / delayed / prioritized / waiting-children) based on its options.
    *
    * The backend uses its own connection — callers never pass one in.
+   *
+   * @param onJobAdded - Optional callback invoked when the job was actually
+   * stored. Duplicate and deduplicated adds that return an existing id do not
+   * invoke it. Backends that cannot tell stored from duplicate may invoke it
+   * for every successful reply.
    */
   addJob(
     job: JobJson,
     jobId: string,
     parentKeyOpts?: ParentKeyOpts,
+    onJobAdded?: (id: string) => void,
   ): Promise<string>;
 
   /**
@@ -240,9 +246,11 @@ export interface IQueueBackend {
 
   /**
    * Atomically inserts a flow (tree) of jobs that may span multiple queues,
-   * returning one `[error, idOrCode]` tuple per entry, in the same order they
-   * were provided. Each entry is self-describing (it carries its own queue
-   * `prefix`/`queueName`), so the operation is not bound to a single queue.
+   * returning one `[error, idOrCode, stored?]` tuple per entry, in the same
+   * order they were provided. Each entry is self-describing (it carries its
+   * own queue `prefix`/`queueName`), so the operation is not bound to a
+   * single queue. `stored` is false when the id is a duplicate or
+   * deduplicated existing job; backends that cannot tell omit it.
    *
    * For the Redis adapter this is a single `MULTI`; a SQL backend would use a
    * single transaction.
@@ -255,7 +263,7 @@ export interface IQueueBackend {
       prefix: string;
       queueName: string;
     }[],
-  ): Promise<[Error | null, string | number][]>;
+  ): Promise<[Error | null, string | number, stored?: boolean][]>;
 
   /**
    * Registers a job scheduler and enqueues its next delayed iteration.

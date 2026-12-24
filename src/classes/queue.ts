@@ -346,9 +346,13 @@ export class Queue<
           opts = { ...opts, telemetry };
         }
 
-        const job = await this.addJob(name, data, opts);
-
-        this.recordJobAddedMetric(job.name, job.data, job.opts);
+        const job = await this.addJob(name, data, opts, storedJob =>
+          this.recordJobAddedMetric(
+            storedJob.name,
+            storedJob.data,
+            storedJob.opts,
+          ),
+        );
 
         span?.setAttributes({
           [TelemetryAttributes.JobName]: name,
@@ -392,6 +396,7 @@ export class Queue<
     name: NameType,
     data: DataType,
     opts?: JobsOptions,
+    onJobAdded?: (job: Job<DataType, ResultType, NameType>) => void,
   ): Promise<Job<DataType, ResultType, NameType>> {
     const jobId = opts?.jobId;
 
@@ -410,6 +415,7 @@ export class Queue<
       name,
       data,
       mergedOpts,
+      onJobAdded,
     );
     this.emit('waiting', job as JobBase<DataType, ResultType, NameType>);
 

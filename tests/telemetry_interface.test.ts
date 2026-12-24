@@ -1366,6 +1366,89 @@ describe('Telemetry', () => {
         ).toEqual(['stored']);
       });
 
+      it('does not record a Queue.add that reuses an existing jobId', async () => {
+        const first = await metricsQueue.add('testJob', {}, { jobId: 'same' });
+        const second = await metricsQueue.add('testJob', {}, { jobId: 'same' });
+
+        expect(first.id).toBe('same');
+        expect(second.id).toBe('same');
+
+        const meter = metricsTelemetryClient.meter as MockMeter;
+        const counter = meter.counters.get(MetricNames.JobsAdded)!;
+        expect(counter.values).toHaveLength(1);
+        expect(
+          counter.values[0].attributes?.[TelemetryAttributes.JobName],
+        ).toBe('testJob');
+      });
+
+      it('does not record a duplicate jobId in addBulk', async () => {
+        const jobs = await metricsQueue.addBulk([
+          { name: 'a', data: {}, opts: { jobId: 'same' } },
+          { name: 'a', data: {}, opts: { jobId: 'same' } },
+        ]);
+
+        expect(jobs.map(job => job.id)).toEqual(['same', 'same']);
+
+        const meter = metricsTelemetryClient.meter as MockMeter;
+        const counter = meter.counters.get(MetricNames.JobsAdded)!;
+        expect(counter.values).toHaveLength(1);
+        expect(
+          counter.values[0].attributes?.[TelemetryAttributes.JobName],
+        ).toBe('a');
+      });
+
+      it('does not record a Queue.add that is deduplicated', async () => {
+        const first = await metricsQueue.add(
+          'testJob',
+          {},
+          { deduplication: { id: 'd1' } },
+        );
+        const second = await metricsQueue.add(
+          'testJob',
+          {},
+          { deduplication: { id: 'd1' } },
+        );
+
+        expect(second.id).toBe(first.id);
+
+        const meter = metricsTelemetryClient.meter as MockMeter;
+        const counter = meter.counters.get(MetricNames.JobsAdded)!;
+        expect(counter.values).toHaveLength(1);
+      });
+
+      it('does not record FlowProducer.add when the tree job ids already exist', async () => {
+        const flowProducer = new FlowProducer({
+          connection,
+          prefix,
+          telemetry: metricsTelemetryClient,
+        });
+
+        const tree = {
+          name: 'root',
+          queueName,
+          data: {},
+          opts: { jobId: 'root' },
+          children: [
+            { name: 'child', queueName, data: {}, opts: { jobId: 'child' } },
+          ],
+        };
+
+        const first = await flowProducer.add(tree);
+        const second = await flowProducer.add(tree);
+        await flowProducer.close();
+
+        expect(first.job.id).toBe('root');
+        expect(second.job.id).toBe('root');
+        expect(first.children?.[0].job.id).toBe('child');
+        expect(second.children?.[0].job.id).toBe('child');
+
+        const meter = metricsTelemetryClient.meter as MockMeter;
+        const counter = meter.counters.get(MetricNames.JobsAdded)!;
+        expect(
+          counter.values.map(v => v.attributes?.[TelemetryAttributes.JobName]),
+        ).toEqual(['root', 'child']);
+      });
+
       it('passes the job data to the extra attributes function', async () => {
         const queue = new Queue(queueName, {
           connection,

@@ -566,6 +566,7 @@ export class PostgresQueueBackend
     job: JobJson,
     jobId: string,
     parentKeyOpts: ParentKeyOpts = {},
+    onJobAdded?: (id: string) => void,
   ): Promise<string> {
     const opts = (job.opts ?? {}) as JobsOptions;
     const jobOpts = job.delay == null ? opts : { ...opts, delay: job.delay };
@@ -600,7 +601,12 @@ export class PostgresQueueBackend
       }
       throw err;
     }
-    return rows[0].id;
+    const id = rows[0].id;
+    const code = Number(id);
+    if (!(Number.isInteger(code) && code < 0)) {
+      onJobAdded?.(id);
+    }
+    return id;
   }
 
   async addJobs(
@@ -688,7 +694,7 @@ export class PostgresQueueBackend
       prefix: string;
       queueName: string;
     }[],
-  ): Promise<[Error | null, string | number][]> {
+  ): Promise<[Error | null, string | number, stored?: boolean][]> {
     // Build an ordered (roots-first) JSON array; the SQL function inserts the
     // whole tree in a single atomic statement. Each entry is self-describing
     // (carries its own queue), so the flow can span multiple queues.

@@ -26,12 +26,14 @@
             [8]  repeat job key
             [9] deduplication key
             [10] defer parent release (flow inserts)
+            [11] report stored (1 = return {jobId, stored})
 
       ARGV[2] Json stringified job data
       ARGV[3] msgpacked options
 
       Output:
         jobId  - OK
+        {jobId, stored} - when args[11] is set (stored is 1 or 0)
         -5     - Missing parent key
 ]] 
 local metaKey = KEYS[2]
@@ -57,9 +59,11 @@ local parent = args[7]
 local repeatJobKey = args[8]
 local deduplicationKey = args[9]
 local deferParentRelease = args[10]
+local reportStored = args[11]
 local parentData
 
 -- Includes
+--- @include "includes/addJobResult"
 --- @include "includes/addJobWithPriority"
 --- @include "includes/deduplicateJob"
 --- @include "includes/storeJob"
@@ -86,9 +90,9 @@ else
     jobId = args[2]
     jobIdKey = args[1] .. jobId
     if rcall("EXISTS", jobIdKey) == 1 then
-        return handleDuplicatedJob(jobIdKey, jobId, parentKey, parent,
+        return addJobResult(handleDuplicatedJob(jobIdKey, jobId, parentKey, parent,
             parentData, parentDependenciesKey, completedKey, eventsKey,
-            maxEvents, timestamp, deferParentRelease)
+            maxEvents, timestamp, deferParentRelease), 0, reportStored)
     end
 end
 
@@ -96,7 +100,7 @@ local deduplicationJobId = deduplicateJob(opts['de'], jobId, KEYS[5],
   deduplicationKey, eventsKey, maxEvents, args[1], args[3], ARGV[2], opts,
   parentKey, parentData, parentDependenciesKey, repeatJobKey, timestamp)
 if deduplicationJobId then
-  return deduplicationJobId
+  return addJobResult(deduplicationJobId, 0, reportStored)
 end
 
 -- Store the job.
@@ -117,4 +121,4 @@ if parentDependenciesKey ~= nil then
     rcall("SADD", parentDependenciesKey, jobIdKey)
 end
 
-return jobId
+return addJobResult(jobId, 1, reportStored)

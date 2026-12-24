@@ -262,6 +262,7 @@ export class Job<
    * @param name - the name of the job.
    * @param data - the payload of the job.
    * @param opts - the options bag for this job.
+   * @param onJobAdded - optional callback invoked when the job was stored.
    * @returns The created Job instance
    */
   static async create<T = any, R = any, N extends string = string>(
@@ -269,18 +270,27 @@ export class Job<
     name: N,
     data: T,
     opts?: JobsOptions,
+    onJobAdded?: (job: Job<T, R, N>) => void,
   ): Promise<Job<T, R, N>> {
     const job = new this<T, R, N>(queue, name, data, opts, opts && opts.jobId);
 
     const jobData = job.asJSON();
     job.validateOptions(jobData);
 
-    job.id = await job.backend.addJob(jobData, job.id, {
-      parentKey: job.parentKey,
-      parentDependenciesKey: job.parentKey
-        ? `${job.parentKey}:dependencies`
-        : '',
-    });
+    job.id = await job.backend.addJob(
+      jobData,
+      job.id,
+      {
+        parentKey: job.parentKey,
+        parentDependenciesKey: job.parentKey
+          ? `${job.parentKey}:dependencies`
+          : '',
+      },
+      id => {
+        job.id = id;
+        onJobAdded?.(job);
+      },
+    );
 
     return job;
   }

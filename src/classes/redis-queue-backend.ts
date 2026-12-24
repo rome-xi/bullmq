@@ -659,6 +659,58 @@ export class RedisQueueBackend extends EventEmitter implements IQueueBackend {
     return this.execCommand(client, 'addStandardJob', argsList);
   }
 
+  private asJobId(value: string | number | Buffer): string {
+    if (typeof value === 'string') {
+      return value;
+    }
+    if (Buffer.isBuffer(value)) {
+      return value.toString();
+    }
+    return String(value);
+  }
+
+  /**
+   * Parses the reply of an add* Lua script.
+   *
+   * With reportStored (args[11]), a successful insert is `{jobId, 1}` and a
+   * duplicate/deduplicated add is `{jobId, 0}`. Error codes stay negative
+   * numbers. Scripts that omit args[11] still return a plain jobId string.
+   */
+  private parseAddJobReply(result: string | number | Buffer | any[]): {
+    id: string;
+    stored: boolean;
+    errorCode?: number;
+  } {
+    if (typeof result === 'number' && result < 0) {
+      return { id: result.toString(), stored: false, errorCode: result };
+    }
+
+    if (Array.isArray(result) && result.length >= 2) {
+      return {
+        id: this.asJobId(result[0]),
+        stored: Number(result[1]) === 1,
+      };
+    }
+
+    return {
+      id: this.asJobId(result as string | number | Buffer),
+      stored: true,
+    };
+  }
+
+  /**
+   * Pipeline/MULTI queues the command and returns the transaction object, not
+   * the Redis reply. Those replies arrive later on `exec()`.
+   */
+  private isQueuedAddReply(result: unknown): boolean {
+    return (
+      result != null &&
+      typeof result === 'object' &&
+      !Array.isArray(result) &&
+      !Buffer.isBuffer(result)
+    );
+  }
+
   /**
    * Low-level Redis adapter helper: queues/executes a single job insert on the
    * provided client or transaction (pipeline/multi). This is the only place
@@ -674,6 +726,7 @@ export class RedisQueueBackend extends EventEmitter implements IQueueBackend {
     jobId: string,
     parentKeyOpts: ParentKeyOpts = {},
     keys: KeysMap = this.queue.keys,
+    onJobAdded?: (id: string) => void,
   ): Promise<string> {
     const opts = job.opts;
     const queueKeys = keys;
@@ -691,11 +744,12 @@ export class RedisQueueBackend extends EventEmitter implements IQueueBackend {
       job.repeatJobKey,
       job.deduplicationId ? `${queueKeys.de}:${job.deduplicationId}` : null,
       parentKeyOpts.deferParentRelease ? 1 : null,
+      1, // reportStored: return {jobId, stored} so metrics can skip duplicates
     ];
 
     const encodedOpts = pack(optsAsJSON(opts));
 
-    let result: string | number;
+    let result: string | number | any[];
 
     if (parentKeyOpts.addToWaitingChildren) {
       result = await this.addParentJob(client, job, encodedOpts, args, keys);
@@ -713,24 +767,41 @@ export class RedisQueueBackend extends EventEmitter implements IQueueBackend {
       result = await this.addStandardJob(client, job, encodedOpts, args, keys);
     }
 
-    if (<number>result < 0) {
+    if (this.isQueuedAddReply(result)) {
+      return result as any;
+    }
+
+    const parsed = this.parseAddJobReply(result);
+    if (parsed.errorCode != null) {
       throw this.finishedErrors({
-        code: <number>result,
+        code: parsed.errorCode,
         parentKey: parentKeyOpts.parentKey,
         command: 'addJob',
       });
     }
 
-    return <string>result;
+    if (parsed.stored) {
+      onJobAdded?.(parsed.id);
+    }
+
+    return parsed.id;
   }
 
   async addJob(
     job: JobJson,
     jobId: string,
     parentKeyOpts: ParentKeyOpts = {},
+    onJobAdded?: (id: string) => void,
   ): Promise<string> {
     const client = await this.queue.client;
-    return this.addJobToTransaction(client, job, jobId, parentKeyOpts);
+    return this.addJobToTransaction(
+      client,
+      job,
+      jobId,
+      parentKeyOpts,
+      this.queue.keys,
+      onJobAdded,
+    );
   }
 
   async addJobs(
@@ -755,22 +826,20 @@ export class RedisQueueBackend extends EventEmitter implements IQueueBackend {
       );
     }
 
-    const results = (await pipeline.exec()) as [
-      null | Error,
-      string | number,
-    ][];
+    const results = (await pipeline.exec()) as [null | Error, any][];
 
     // A pipeline is not atomic, so report every stored job before failing.
     const ids: string[] = [];
     let firstError: Error | undefined;
-    results.forEach(([err, id], index) => {
+    results.forEach(([err, raw], index) => {
       if (err) {
         firstError ??= err;
         return;
       }
-      ids.push(id as string);
-      if (typeof id !== 'number') {
-        onJobAdded?.(index, id);
+      const parsed = this.parseAddJobReply(raw);
+      ids.push(parsed.id);
+      if (parsed.stored) {
+        onJobAdded?.(index, parsed.id);
       }
     });
 
@@ -798,7 +867,7 @@ export class RedisQueueBackend extends EventEmitter implements IQueueBackend {
       prefix: string;
       queueName: string;
     }[],
-  ): Promise<[Error | null, string | number][]> {
+  ): Promise<[Error | null, string | number, stored?: boolean][]> {
     const client = await this.queue.client;
     const multi = client.multi();
 
@@ -849,7 +918,7 @@ export class RedisQueueBackend extends EventEmitter implements IQueueBackend {
       ]);
     }
 
-    const results = (await multi.exec()) as [Error | null, string | number][];
+    const results = (await multi.exec()) as [Error | null, any][];
 
     // Callers index the results by entry, so drop the trailing parent-release
     // replies.
@@ -858,7 +927,19 @@ export class RedisQueueBackend extends EventEmitter implements IQueueBackend {
         throw err;
       }
     }
-    return results.slice(0, entries.length);
+
+    return results
+      .slice(0, entries.length)
+      .map(([err, raw]): [Error | null, string | number, boolean?] => {
+        if (err) {
+          return [err, 0];
+        }
+        const parsed = this.parseAddJobReply(raw);
+        if (parsed.errorCode != null) {
+          return [null, parsed.errorCode];
+        }
+        return [null, parsed.id, parsed.stored];
+      });
   }
 
   protected pauseArgs(pause: boolean, emitEvent = true): (string | number)[] {
