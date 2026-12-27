@@ -17,6 +17,10 @@ const sandbox = <T, R, N extends string>(
     let msgHandler: any;
     let exitHandler: any;
     let abortHandler: (() => void) | undefined;
+    // True only after the child reports it finished this job. A parent-side
+    // command failure (updateProgress, log, …) rejects while the child is
+    // still running; that child must not be released back into the free pool.
+    let childFinished = false;
     try {
       const done: Promise<R> = new Promise((resolve, reject) => {
         const initChild = async () => {
@@ -36,6 +40,7 @@ const sandbox = <T, R, N extends string>(
               try {
                 switch (msg.cmd) {
                   case ParentCommand.Completed:
+                    childFinished = true;
                     resolve(msg.value);
                     break;
                   case ParentCommand.Failed:
@@ -45,6 +50,9 @@ const sandbox = <T, R, N extends string>(
                     // while ParentCommand.Error carries it under `err`. Read
                     // from either key so the failure reason is never lost.
                     Object.assign(err, msg.value ?? msg.err);
+                    if (msg.cmd === ParentCommand.Failed) {
+                      childFinished = true;
+                    }
                     reject(err);
                     break;
                   }
@@ -173,7 +181,17 @@ const sandbox = <T, R, N extends string>(
         child.off('message', msgHandler);
         child.off('exit', exitHandler);
         if (child.exitCode === null && child.signalCode === null) {
-          childPool.release(child);
+          if (childFinished) {
+            childPool.release(child);
+          } else {
+            // Still running (e.g. a job command failed in the parent). Kill
+            // instead of releasing so the next retain() does not get a busy
+            // child. Do not await: the job has already settled, and waiting
+            // on SIGTERM could delay moveToFailed past the lock TTL.
+            childPool.kill(child, 'SIGTERM').catch(() => {
+              // Child may have already exited.
+            });
+          }
         }
       }
     }

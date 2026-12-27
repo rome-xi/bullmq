@@ -267,6 +267,7 @@ describe('Sandbox error message handling', () => {
     const fakeChildPool: any = {
       retain: async () => fakeChild,
       release: () => {},
+      kill: async () => {},
     };
 
     const processFn = sandbox('fake-process-file', fakeChildPool);
