@@ -87,6 +87,56 @@ describe('Job Scheduler', () => {
     });
   });
 
+  describe('when next-iteration scheduling throws', () => {
+    it('should emit an error but still return the already-active job', async () => {
+      const scheduledJob = await queue.upsertJobScheduler('test-scheduler', {
+        pattern: '* * * * * *',
+      });
+      expect(scheduledJob).toBeTruthy();
+
+      const worker = new Worker(queueName, async () => {}, {
+        autorun: false,
+        connection,
+        prefix,
+        settings: {
+          repeatStrategy: () => {
+            throw new Error('invalid repeat metadata');
+          },
+        },
+      });
+      await worker.waitUntilReady();
+
+      const errors: Error[] = [];
+      const activeJobs: Job[] = [];
+      worker.on('error', err => {
+        errors.push(err);
+      });
+      worker.on('active', job => {
+        activeJobs.push(job);
+      });
+
+      const nextJob = await (worker as any).nextJobFromJobData(
+        scheduledJob!.asJSON(),
+        scheduledJob!.id!,
+        'token',
+      );
+
+      expect(nextJob).toBeDefined();
+      expect(nextJob.id).toBe(scheduledJob!.id);
+      expect(activeJobs).toHaveLength(1);
+      expect(activeJobs[0].id).toBe(scheduledJob!.id);
+      expect(
+        errors.some(err =>
+          err.message.includes(
+            'Failed to add repeatable job for next iteration',
+          ),
+        ),
+      ).toBe(true);
+
+      await worker.close();
+    });
+  });
+
   describe('when endDate is not greater than current timestamp', () => {
     it('throws an error', async () => {
       await expect(
@@ -2918,34 +2968,27 @@ describe('Job Scheduler', () => {
     });
 
     it('should allow repeatable jobs to be retried infinitely when stalled', async () => {
-      clock.restore(); // Use real timers with mocked delay
-      // TODO: Move timeout to test options: { timeout: 8000 } // Increased timeout for CI environments
+      clock.restore();
+      // TODO: Move timeout to test options: { timeout: 8000 }
 
       const stalledEvents: string[] = [];
-      let jobProcessingAttempts = 0;
-      let mockCallCount = 0;
 
       const worker = new Worker(
         queueName,
         async () => {
-          jobProcessingAttempts++;
-          return { result: 'completed' };
+          // Hold the lock past lockDuration so the stalled checker can run.
+          await delay(10000);
         },
         {
-          autorun: false,
           connection,
           prefix,
           maxStalledCount: 2, // Regular jobs would fail after 2 stalls
-          lockDuration: 1000, // 1 second lock
-          stalledInterval: 100, // Check for stalled jobs every 500ms
+          lockDuration: 250,
+          stalledInterval: 100,
+          skipLockRenewal: true,
+          concurrency: 5,
         },
       );
-
-      // Mock the worker's delay method to make retryIfFailed much faster
-      const delayStub = sinon.stub(worker, 'delay').callsFake(async () => {
-        // Make retryIfFailed delays instant for testing
-        return Promise.resolve();
-      });
 
       const stalled = new Promise<void>(resolve => {
         worker.on('stalled', jobId => {
@@ -2956,27 +2999,10 @@ describe('Job Scheduler', () => {
         });
       });
 
-      // Mock the job scheduler's upsertJobScheduler to fail more times than retryIfFailed limit (3)
-      const jobScheduler = await worker.jobScheduler;
-      const originalUpsertJobScheduler =
-        jobScheduler.upsertJobScheduler.bind(jobScheduler);
-
-      jobScheduler.upsertJobScheduler = async (...args) => {
-        mockCallCount++;
-        if (mockCallCount <= 3) {
-          // Fail many times to ensure we reach moveToDelayed fallback
-          throw new Error(
-            `Simulated scheduler update failure (attempt ${mockCallCount})`,
-          );
-        }
-        return originalUpsertJobScheduler(...args);
-      };
-
-      // Add a repeatable job
       const job = await queue.upsertJobScheduler(
         'infinite-retry-scheduler',
         {
-          every: 1000, // 1 second for fake timer testing
+          every: 1000,
         },
         {
           name: 'scheduler-job',
@@ -2984,23 +3010,12 @@ describe('Job Scheduler', () => {
         },
       );
 
-      // Ensure the worker is ready and starts processing
-      await worker.waitUntilReady();
-
-      worker.run();
-
       const jobId = job!.id!;
 
-      // Wait for processing and stalling to occur with mocked delays
       await stalled;
 
-      // Verify that the repeatable job attempted scheduler updates (retryIfFailed working)
-      expect(mockCallCount).toBeGreaterThan(
-        0,
-        `Should have attempted scheduler update at least once, got ${mockCallCount}`,
-      );
+      expect(stalledEvents.length).toBeGreaterThanOrEqual(3);
 
-      // Check that the job may have stalled but wasn't permanently failed
       const finalJob = await queue.getJob(jobId);
       if (finalJob) {
         const finalJobState = await finalJob.getState();
@@ -3010,12 +3025,8 @@ describe('Job Scheduler', () => {
         );
       }
 
-      // Restore the original methods
-      jobScheduler.upsertJobScheduler = originalUpsertJobScheduler;
-
       try {
-        delayStub.restore(); // Restore the delay stub
-        await worker.close();
+        await worker.close(true);
       } catch (error) {
         // Ignore cleanup errors
       }

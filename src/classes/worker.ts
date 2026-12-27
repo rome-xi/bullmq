@@ -1025,16 +1025,13 @@ export class Worker<
           this.emit('error', schedulingError);
         }
       } catch (err) {
-        // Emit error but don't throw to avoid breaking current job completion
+        // Emit error but don't throw so the already-active job still runs.
         // Note: This means the next repeatable job will not be scheduled
         const errorMessage = err instanceof Error ? err.message : String(err);
         const schedulingError = new Error(
           `Failed to add repeatable job for next iteration: ${errorMessage}`,
         );
         this.emit('error', schedulingError);
-
-        // Return undefined to indicate no next job is available
-        return undefined;
       }
 
       this.emit('active', job, 'waiting');
